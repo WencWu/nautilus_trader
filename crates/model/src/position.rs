@@ -1453,6 +1453,7 @@ impl Position {
         expected.apply_adjustment_state(adjustment, false)?;
 
         if expected.signed_qty != self.signed_qty
+            || expected.avg_px_open != self.avg_px_open
             || expected.quantity != self.quantity
             || expected.peak_qty != self.peak_qty
             || expected.side != self.side
@@ -1477,6 +1478,7 @@ impl Position {
         self.side = prior.side;
         self.realized_pnl = prior.realized_pnl;
         self.cost_open = prior.cost_open;
+        self.avg_px_open = prior.avg_px_open;
         self.realized_pnl_remainder = prior.realized_pnl_remainder;
         self.ts_last = prior.ts_last;
 
@@ -1495,7 +1497,25 @@ impl Position {
         )?;
         let quantity = quantity(signed_qty.abs(), self.size_precision)?;
 
-        let cost_open = if adjustment.quantity_change.is_some() {
+        let split = adjustment.adjustment_type == PositionAdjustmentType::StockSplit;
+        let average = if split {
+            if self.side != PositionSide::Long
+                || self.is_inverse
+                || signed_qty <= Decimal::ZERO
+                || !signed_qty.fract().is_zero()
+                || !self.signed_qty.fract().is_zero()
+                || signed_qty == self.signed_qty
+                || adjustment.pnl_change.is_some()
+            {
+                return Err(invalid(
+                    "A stock split requires a change between positive whole shares",
+                ));
+            }
+            div(self.cost_open, signed_qty)?
+        } else {
+            self.avg_px_open
+        };
+        let cost_open = if !split && adjustment.quantity_change.is_some() {
             if self.signed_qty.is_zero() {
                 mul_rounded(self.avg_px_open, signed_qty.abs())?
             } else {
@@ -1522,6 +1542,7 @@ impl Position {
         self.signed_qty = signed_qty;
         self.quantity = quantity;
         self.peak_qty = self.peak_qty.max(quantity);
+        self.avg_px_open = average;
         self.cost_open = cost_open;
         self.realized_pnl = realized_pnl;
         self.realized_pnl_remainder = remainder;
@@ -6486,6 +6507,58 @@ mod tests {
         assert_eq!(restored.commissions(), position.commissions());
         assert_eq!(restored.replay_events.len(), position.replay_events.len());
         assert_eq!(restored.fill_voids.len(), position.fill_voids.len());
+    }
+
+    #[test]
+    fn stock_split_replays_between_real_fills() {
+        let instrument = InstrumentAny::Equity(equity_aapl());
+        let id = PositionId::from("P-1");
+        let buy = OrderFilledSpec::builder()
+            .instrument_id(instrument.id())
+            .position_id(id)
+            .order_side(OrderSide::Buy)
+            .last_qty(Quantity::from(100))
+            .last_px(Price::from("20.00"))
+            .currency(Currency::USD())
+            .ts_event(UnixNanos::from(1))
+            .build();
+        let mut position = Position::new(&instrument, buy.clone());
+        let split = PositionAdjusted::new(
+            buy.trader_id,
+            buy.strategy_id,
+            buy.instrument_id,
+            id,
+            buy.account_id,
+            PositionAdjustmentType::StockSplit,
+            Some(dec!(100)),
+            None,
+            None,
+            uuid4(),
+            UnixNanos::from(2),
+            UnixNanos::from(2),
+        );
+        position.apply_adjustment(split).unwrap();
+        position.rebuild_from_replay(|_| {}).unwrap();
+        assert_eq!(position.cost_open, dec!(2000));
+        assert_eq!(position.avg_px_open, dec!(10));
+        assert_eq!(position.quantity, Quantity::from(200));
+        assert_eq!(position.events, vec![buy.clone()]);
+        let sell = OrderFilledSpec::builder()
+            .instrument_id(instrument.id())
+            .position_id(id)
+            .client_order_id(ClientOrderId::from("O-SELL"))
+            .trade_id(TradeId::from("T-SELL"))
+            .order_side(OrderSide::Sell)
+            .last_qty(Quantity::from(200))
+            .last_px(Price::from("11.00"))
+            .currency(Currency::USD())
+            .ts_event(UnixNanos::from(3))
+            .build();
+        position.try_apply(&sell).unwrap();
+        position.rebuild_from_replay(|_| {}).unwrap();
+        assert_eq!(position.events, vec![buy, sell]);
+        assert_eq!(position.realized_pnl, Some(Money::from("200 USD")));
+        assert!(position.is_closed());
     }
 
     #[rstest]

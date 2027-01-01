@@ -265,6 +265,7 @@ enum AccountAdjustmentFailureKind {
     MissingBalance,
     MissingAccount,
     AccountStateGeneration,
+    Settlement,
 }
 
 impl From<&AccountAdjustmentError> for AccountAdjustmentFailureKind {
@@ -275,6 +276,7 @@ impl From<&AccountAdjustmentError> for AccountAdjustmentFailureKind {
             AccountAdjustmentError::MissingBalance(_) => Self::MissingBalance,
             AccountAdjustmentError::MissingAccount(_) => Self::MissingAccount,
             AccountAdjustmentError::AccountStateGeneration(_) => Self::AccountStateGeneration,
+            AccountAdjustmentError::Settlement(_) => Self::Settlement,
         }
     }
 }
@@ -285,7 +287,7 @@ impl AccountAdjustmentFailureKind {
             Self::TotalOverflow | Self::FreeBalanceOverflow | Self::AccountStateGeneration => {
                 AccountAdjustmentFailureDisposition::Retry
             }
-            Self::MissingBalance | Self::MissingAccount => {
+            Self::MissingBalance | Self::MissingAccount | Self::Settlement => {
                 AccountAdjustmentFailureDisposition::RecordUnapplied
             }
         }

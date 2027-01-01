@@ -5212,6 +5212,7 @@ fn process_rollover(
 
     match module.process(ts_now, &ctx).unwrap() {
         SimulationModuleResult::NotReady => Vec::new(),
+        SimulationModuleResult::Equity(_) => panic!("Unexpected equity settlement in FX rollover"),
         SimulationModuleResult::Completed(adjustments) => {
             module
                 .acknowledge(&vec![AccountAdjustmentOutcome::Applied; adjustments.len()])

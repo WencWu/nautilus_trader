@@ -32,7 +32,7 @@ use nautilus_core::UnixNanos;
 use nautilus_execution::matching_engine::OrderMatchingEngine;
 use nautilus_model::{
     data::Data,
-    identifiers::{InstrumentId, Venue},
+    identifiers::{InstrumentId, PositionId, Venue},
     instruments::InstrumentAny,
     types::{Currency, Money},
 };
@@ -175,6 +175,17 @@ impl From<SimulationModuleAny> for SimulationModuleHandle {
     }
 }
 
+/// Whole-share changes and one cash credit for a single simulated cash account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EquitySettlement {
+    /// Exchange clock at which to apply this batch.
+    pub timestamp: UnixNanos,
+    /// Signed share deltas, one per open long equity position.
+    pub changes: Vec<(PositionId, i64)>,
+    /// Non-negative credit in the settlement currency (zero for splits alone).
+    pub credit: Money,
+}
+
 /// Result of processing a simulation module.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SimulationModuleResult {
@@ -182,6 +193,8 @@ pub enum SimulationModuleResult {
     NotReady,
     /// The module produced a complete batch, which may be empty.
     Completed(Vec<Money>),
+    /// Apply together and acknowledge with a single outcome.
+    Equity(EquitySettlement),
 }
 
 /// Failure applying an account adjustment produced by a simulation module.
@@ -197,11 +210,14 @@ pub enum AccountAdjustmentError {
     MissingAccount(Venue),
     /// Generating the updated account state failed.
     AccountStateGeneration(String),
+    /// A settlement was rejected or rolled back.
+    Settlement(String),
 }
 
 impl Display for AccountAdjustmentError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Settlement(reason) => write!(f, "Cannot settle equities: {reason}"),
             Self::TotalOverflow(currency) => {
                 write!(
                     f,

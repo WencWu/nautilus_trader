@@ -84,8 +84,8 @@ use ustr::Ustr;
 use crate::{
     config::SimulatedVenueConfig,
     modules::{
-        AccountAdjustmentError, AccountAdjustmentOutcome, ExchangeContext, SimulationModule,
-        SimulationModuleHandle, SimulationModuleResult,
+        AccountAdjustmentError, AccountAdjustmentOutcome, EquitySettlement, ExchangeContext,
+        SimulationModule, SimulationModuleHandle, SimulationModuleResult,
     },
 };
 
@@ -1667,6 +1667,152 @@ impl SimulatedExchange {
         true
     }
 
+    fn settle_equities(&self, now: UnixNanos, batch: EquitySettlement) -> anyhow::Result<()> {
+        let credit = batch.credit;
+        anyhow::ensure!(
+            batch.timestamp == now && self.clock.borrow().timestamp_ns() == now,
+            "Settlement must use the current exchange timestamp"
+        );
+        anyhow::ensure!(
+            !batch.changes.is_empty() && credit.raw() >= 0,
+            "Invalid settlement batch"
+        );
+        let client = self
+            .exec_client
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Missing execution client"))?;
+        anyhow::ensure!(
+            !self.frozen_account
+                && self.account_type == AccountType::Cash
+                && client.venue() == self.id,
+            "Expected an active cash venue"
+        );
+        let cache = self.cache.borrow();
+        let account = cache
+            .account_for_venue_owned(&self.id)
+            .ok_or(AccountAdjustmentError::MissingAccount(self.id))?;
+        anyhow::ensure!(
+            matches!(account, AccountAny::Cash(_)) && account.id() == client.account_id(),
+            "Cash account mismatch"
+        );
+        let mut expected = *account
+            .balance(Some(credit.currency))
+            .ok_or(AccountAdjustmentError::MissingBalance(credit.currency))?;
+        expected.total = expected
+            .total
+            .checked_add(credit)
+            .ok_or(AccountAdjustmentError::TotalOverflow(credit.currency))?;
+        expected.free = expected
+            .free
+            .checked_add(credit)
+            .ok_or(AccountAdjustmentError::FreeBalanceOverflow(credit.currency))?;
+
+        let mut seen = std::collections::HashSet::new();
+        let mut changes = Vec::new();
+        for (id, delta) in batch.changes {
+            anyhow::ensure!(seen.insert(id), "Duplicate position {id}");
+            let position = cache
+                .position_ref(&id)
+                .ok_or_else(|| anyhow::anyhow!("Unknown position {id}"))?
+                .clone_without_events();
+            let instrument = position.instrument_id;
+            anyhow::ensure!(
+                instrument.venue == self.id
+                    && position.account_id == account.id()
+                    && position.ts_last <= now
+                    && position.settlement_currency == credit.currency
+                    && matches!(
+                        self.instruments.get(&instrument),
+                        Some(InstrumentAny::Equity(_))
+                    ),
+                "Position {id} does not match this equity settlement"
+            );
+            // Include locally held and in-flight orders, even before account assignment
+            anyhow::ensure!(
+                self.get_open_orders(Some(instrument)).is_empty()
+                    && cache
+                        .orders_refs(None, Some(&instrument), None, None, None)
+                        .iter()
+                        .all(|order| order.is_closed()),
+                "Outstanding orders for {instrument}"
+            );
+            let event = PositionAdjusted::new(
+                position.trader_id,
+                position.strategy_id,
+                instrument,
+                id,
+                account.id(),
+                PositionAdjustmentType::StockSplit,
+                Some(Decimal::from(delta)),
+                None,
+                None,
+                UUID4::new(),
+                now,
+                now,
+            );
+            let mut next = position.clone_without_events();
+            next.apply_adjustment(event)?;
+            changes.push((position, event, next.quantity));
+        }
+        drop(cache);
+
+        let mut attempted = 0;
+        let result = (|| -> anyhow::Result<()> {
+            for (prior, event, _) in &changes {
+                attempted += 1;
+                self.cache
+                    .borrow_mut()
+                    .update_position_from_adjustment(prior.id, *event)?;
+            }
+            if credit.raw() > 0 {
+                self.try_adjust_account_balance(credit, false)?;
+            }
+            // Dispatch can succeed without a portfolio handler applying the account state
+            let cache = self.cache.borrow();
+            anyhow::ensure!(
+                cache
+                    .account_ref(&account.id())
+                    .is_some_and(|a| a.balance(Some(credit.currency)) == Some(&expected)),
+                "Cash credit was not applied"
+            );
+            for (prior, event, quantity) in &changes {
+                anyhow::ensure!(
+                    cache.position_ref(&prior.id).is_some_and(
+                        |p| p.quantity == *quantity && p.adjustments.last() == Some(event)
+                    ),
+                    "Position change was not applied"
+                );
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let mut cache = self.cache.borrow_mut();
+            let mut failures = Vec::new();
+            for (prior, event, _) in changes[..attempted].iter().rev() {
+                if cache
+                    .position_ref(&prior.id)
+                    .is_some_and(|p| p.adjustments.last() == Some(event))
+                    && let Err(reason) = cache.revert_position_adjustment(prior)
+                {
+                    failures.push(reason.to_string());
+                }
+            }
+            if let Err(reason) = cache.update_account_owned(account) {
+                failures.push(reason.to_string());
+            }
+            anyhow::ensure!(
+                failures.is_empty(),
+                "{error}, rollback failed: {failures:?}"
+            );
+            return Err(error);
+        }
+        for (_, event, _) in changes {
+            let topic = switchboard::get_event_position_topic(event.strategy_id);
+            msgbus::publish_position_event(topic, &PositionEvent::PositionAdjusted(event));
+        }
+        Ok(())
+    }
+
     fn apply_funding_adjustments(
         &self,
         adjusted_positions: &[(Position, PositionAdjusted)],
@@ -1833,18 +1979,26 @@ impl SimulatedExchange {
         };
 
         for (module_index, result) in results {
-            if let SimulationModuleResult::Completed(adjustments) = result {
-                let outcomes = adjustments
+            let outcomes = match result {
+                SimulationModuleResult::NotReady => continue,
+                SimulationModuleResult::Equity(batch) => {
+                    vec![match self.settle_equities(ts_now, batch) {
+                        Ok(()) => AccountAdjustmentOutcome::Applied,
+                        Err(error) => AccountAdjustmentOutcome::Failed(
+                            AccountAdjustmentError::Settlement(error.to_string()),
+                        ),
+                    }]
+                }
+                SimulationModuleResult::Completed(adjustments) => adjustments
                     .into_iter()
                     .map(|adjustment| match self.try_adjust_account(adjustment) {
                         Ok(()) => AccountAdjustmentOutcome::Applied,
                         Err(e) => AccountAdjustmentOutcome::Failed(e),
                     })
-                    .collect::<Vec<_>>();
-
-                if let Err(e) = self.modules[module_index].acknowledge(&outcomes) {
-                    return Err(self.store_module_error(module_index, "acknowledge", &e));
-                }
+                    .collect::<Vec<_>>(),
+            };
+            if let Err(e) = self.modules[module_index].acknowledge(&outcomes) {
+                return Err(self.store_module_error(module_index, "acknowledge", &e));
             }
         }
         Ok(())
@@ -3503,6 +3657,257 @@ mod tests {
         Queued,
         /// `use_message_queue = false`: synchronous `process_trading_command`.
         Immediate,
+    }
+
+    // Run with cargo test -p nautilus-backtest --features python --lib equity_settlement
+    #[cfg(feature = "python")]
+    #[rstest]
+    #[case::settled(Some("1005 USD"), false, true)]
+    #[case::unapplied_credit(None, false, false)]
+    #[case::incorrect_credit(Some("1001 USD"), false, false)]
+    #[case::outstanding_order(Some("1005 USD"), true, false)]
+    fn equity_settlement_example(
+        #[case] reported_total: Option<&'static str>,
+        #[case] pending: bool,
+        #[case] success: bool,
+    ) {
+        use crate::python::modules::{
+            PyEquitySettlement, PySimulationModule, pyobject_to_simulation_module_handle,
+        };
+        use nautilus_common::timer::{TimeEvent, TimeEventCallback};
+        use nautilus_model::instruments::stubs::equity_aapl;
+        use pyo3::{ffi::c_str, prelude::*, types::PyDict};
+
+        let mut equity = equity_aapl();
+        equity.id = InstrumentId::from("ABC.SIM");
+        let instrument = InstrumentAny::Equity(equity);
+        let mut venue = setup_exchange(Dispatch::Queued);
+        venue.account_type = AccountType::Cash;
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        venue.clock = clock.clone();
+        let cache = venue.cache.clone();
+        let account = AccountId::from("SIM-001");
+        let exchange = Rc::new(RefCell::new(venue));
+        let client = BacktestExecutionClient::new(
+            TraderId::test_default(),
+            account,
+            &exchange,
+            cache.clone(),
+            clock.clone(),
+            None,
+            None,
+        );
+        let mut venue = exchange.borrow_mut();
+        venue.register_client(Rc::new(client));
+        cache
+            .borrow_mut()
+            .add_instrument(instrument.clone())
+            .unwrap();
+        venue.add_instrument(instrument.clone()).unwrap();
+        let state = AccountState::new(
+            account,
+            AccountType::Cash,
+            vec![AccountBalance::new(
+                Money::from("1000 USD"),
+                Money::from("0 USD"),
+                Money::from("1000 USD"),
+            )],
+            vec![],
+            true,
+            UUID4::new(),
+            0.into(),
+            0.into(),
+            Some(Currency::USD()),
+        );
+        cache.borrow_mut().update_account_state(&state).unwrap();
+        cache.borrow_mut().build_index();
+        let order = OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(instrument.id())
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(100))
+            .build();
+        let fill = TestOrderEventStubs::filled(
+            &order,
+            &instrument,
+            None,
+            None,
+            Some(Price::from("20.00")),
+            Some(Quantity::from(100)),
+            None,
+            Some(Money::from("0 USD")),
+            Some(1.into()),
+            Some(account),
+        );
+        let original = Position::new(&instrument, fill.into());
+        cache
+            .borrow_mut()
+            .add_position(&original, OmsType::Netting)
+            .unwrap();
+        if pending {
+            let mut sell = OrderTestBuilder::new(OrderType::Limit)
+                .instrument_id(instrument.id())
+                .side(OrderSide::Sell)
+                .price(Price::from("22.00"))
+                .quantity(Quantity::from(100))
+                .build();
+            sell.apply(TestOrderEventStubs::submitted(&sell, account))
+                .unwrap();
+            sell.apply(TestOrderEventStubs::accepted(&sell, account, "V-1".into()))
+                .unwrap();
+            assert!(sell.is_open());
+            cache
+                .borrow_mut()
+                .add_order(sell, None, None, false)
+                .unwrap();
+        }
+
+        let sink = cache.clone();
+        let requests = Rc::new(std::cell::Cell::new(0));
+        let count = requests.clone();
+        msgbus::register_account_state_endpoint(
+            "Portfolio.update_account".into(),
+            TypedHandler::from(move |event: &AccountState| {
+                count.set(count.get() + 1);
+                assert_eq!(
+                    sink.borrow().position_ref(&original.id).unwrap().quantity,
+                    Quantity::from(200)
+                );
+                assert_eq!(event.balances[0].total, Money::from("1005 USD"));
+                if let Some(total) = reported_total {
+                    let mut report = event.clone();
+                    report.balances[0] = AccountBalance::new(
+                        Money::from(total),
+                        Money::from("0 USD"),
+                        Money::from(total),
+                    );
+                    sink.borrow_mut().update_account_state(&report).unwrap();
+                }
+            }),
+        );
+
+        let publications = Rc::new(std::cell::Cell::new(0));
+        let published = publications.clone();
+        let view = cache.clone();
+        msgbus::subscribe_position_events(
+            "events.position.*".into(),
+            TypedHandler::from(move |event: &PositionEvent| {
+                assert!(matches!(event, PositionEvent::PositionAdjusted(_)));
+                assert_eq!(
+                    view.borrow()
+                        .account_ref(&account)
+                        .unwrap()
+                        .balance(Some(Currency::USD()))
+                        .unwrap()
+                        .free,
+                    Money::from("1005 USD")
+                );
+                published.set(published.get() + 1);
+            }),
+            None,
+        );
+
+        Python::initialize();
+        Python::attach(|py| {
+            let scope = PyDict::new(py);
+            scope
+                .set_item("SimulationModule", py.get_type::<PySimulationModule>())
+                .unwrap();
+            scope
+                .set_item("EquitySettlement", py.get_type::<PyEquitySettlement>())
+                .unwrap();
+            scope.set_item("credit", Money::from("5 USD")).unwrap();
+            py.run(
+                c_str!(
+                    r#"
+class Split(SimulationModule):
+    applied = None
+
+    def process(self, now, context):
+        if now == 10 and self.applied is None:
+            return EquitySettlement(now, [(context.positions[0].id, 100)], credit)
+
+    def acknowledge(self, outcomes):
+        outcome, = outcomes
+        self.applied = outcome.applied
+
+    def decide(self):
+        return self.applied is True
+
+module = Split()
+"#
+                ),
+                Some(&scope),
+                None,
+            )
+            .unwrap();
+            let module = scope.get_item("module").unwrap().unwrap();
+            venue
+                .modules
+                .push(pyobject_to_simulation_module_handle(py, &module).unwrap());
+            let decisions = Rc::new(RefCell::new(Vec::new()));
+            for (name, time) in [("settle", 10_u64), ("decide", 11)] {
+                let target = module.clone().unbind();
+                let observed = decisions.clone();
+                let callback = TimeEventCallback::RustLocal(Rc::new(move |_: TimeEvent| {
+                    Python::attach(|py| {
+                        observed.borrow_mut().push(
+                            target
+                                .bind(py)
+                                .call_method0("decide")
+                                .unwrap()
+                                .extract::<bool>()
+                                .unwrap(),
+                        );
+                    });
+                }));
+                clock
+                    .borrow_mut()
+                    .set_time_alert_ns(name, time.into(), Some(callback), None)
+                    .unwrap();
+            }
+            // Timers at a given timestamp run before modules, so decide on a later tick
+            for now in [10_u64, 11] {
+                let events = clock.borrow_mut().advance_time(now.into(), true);
+                assert_eq!(events.len(), 1);
+                for handler in clock.borrow().match_handlers(events) {
+                    handler.run();
+                }
+                venue.process_modules(now.into()).unwrap();
+            }
+            assert_eq!(*decisions.borrow(), vec![false, success]);
+            assert_eq!(
+                module
+                    .getattr("applied")
+                    .unwrap()
+                    .extract::<bool>()
+                    .unwrap(),
+                success
+            );
+        });
+        assert_eq!(requests.get(), i32::from(!pending));
+        assert_eq!(publications.get(), i32::from(success));
+        let cache = cache.borrow();
+        let position = cache.position_ref(&original.id).unwrap();
+        assert_eq!(position.events, original.events);
+        if success {
+            assert_eq!(position.quantity, Quantity::from(200));
+            assert_eq!(position.avg_px_open, dec!(10));
+        } else {
+            assert_eq!(
+                serde_json::to_value(&*position).unwrap(),
+                serde_json::to_value(&original).unwrap()
+            );
+        }
+        let balance = cache
+            .account_ref(&account)
+            .unwrap()
+            .balance(Some(Currency::USD()))
+            .copied()
+            .unwrap();
+        assert_eq!(
+            balance.free,
+            Money::from(if success { "1005 USD" } else { "1000 USD" })
+        );
     }
 
     fn setup_exchange(dispatch: Dispatch) -> SimulatedExchange {

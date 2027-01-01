@@ -28,6 +28,7 @@ __all__ = [
     "BacktestVenueConfig",
     "CfdSwapModule",
     "CfdSwapRate",
+    "EquitySettlement",
     "FXRolloverInterestModule",
     "InterestRateRecord",
     "SimulationModule",
@@ -531,6 +532,15 @@ class CfdSwapRate:
     ) -> CfdSwapRate: ...
 
 @typing.final
+class EquitySettlement:
+    def __new__(
+        cls,
+        timestamp: int,
+        changes: typing.Sequence[tuple[model.PositionId, int]],
+        credit: model.Money,
+    ) -> EquitySettlement: ...
+
+@typing.final
 class FXRolloverInterestModule(SimulationModule):
     def __new__(cls, records: typing.Sequence[InterestRateRecord]) -> typing.Self: ...
 
@@ -543,7 +553,7 @@ class SimulationModule:
     def pre_process(self, _data: typing.Any) -> None: ...
     def process(
         self, _ts_now: int, _context: SimulationModuleContext
-    ) -> list[model.Money] | None: ...
+    ) -> EquitySettlement | list[model.Money] | None: ...
     def acknowledge(self, _outcomes: typing.Any) -> None: ...
     def log_diagnostics(self) -> None: ...
     def reset(self) -> None: ...

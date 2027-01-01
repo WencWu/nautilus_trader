@@ -1700,6 +1700,8 @@ pub enum PositionAdjustmentType {
     Commission = 1,
     /// Funding payment affecting position realized PnL.
     Funding = 2,
+    /// Rescales a long position without changing its open cost.
+    StockSplit = 3,
 }
 
 impl FromU8 for PositionAdjustmentType {
@@ -2997,6 +2999,7 @@ mod tests {
         "OtoTriggerMode::Partial=PARTIAL",
         "PositionAdjustmentType::Commission=COMMISSION",
         "PositionAdjustmentType::Funding=FUNDING",
+        "PositionAdjustmentType::StockSplit=STOCK_SPLIT",
         "PositionSide::Flat=FLAT",
         "PositionSide::Long=LONG",
         "PositionSide::Short=SHORT",
@@ -3176,6 +3179,7 @@ mod tests {
             PositionAdjustmentType, from_u8, u8,
             1 => PositionAdjustmentType::Commission,
             2 => PositionAdjustmentType::Funding,
+            3 => PositionAdjustmentType::StockSplit,
         );
     }
 

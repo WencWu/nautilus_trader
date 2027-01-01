@@ -25,7 +25,7 @@ use nautilus_core::{
 };
 use nautilus_model::{
     data::Data,
-    identifiers::{InstrumentId, Venue},
+    identifiers::{InstrumentId, PositionId, Venue},
     instruments::{Instrument, InstrumentAny},
     orderbook::OrderBook,
     position::Position,
@@ -41,7 +41,7 @@ use pyo3::{
 use rust_decimal::Decimal;
 
 use crate::modules::{
-    AccountAdjustmentOutcome, CfdSwapModule, CfdSwapRate, ExchangeContext,
+    AccountAdjustmentOutcome, CfdSwapModule, CfdSwapRate, EquitySettlement, ExchangeContext,
     FXRolloverInterestModule, SimulationModule, SimulationModuleAny, SimulationModuleHandle,
     SimulationModuleResult, fx_rollover::InterestRateRecord,
 };
@@ -80,6 +80,46 @@ pub fn register_simulation_module_extractor<T: PyClass>(
     Ok(())
 }
 
+/// Settle signed whole-share changes and a cash credit as one batch.
+///
+/// Return this from a simulation module on a dedicated clock tick. Each pair
+/// identifies an open long equity position and the number of shares to add
+/// or remove. Non-terminal orders on any affected instrument reject the batch.
+/// The module receives one outcome. Gate the next decision on its `applied`
+/// flag at a later timestamp, since timer callbacks run before modules.
+///
+/// For example, given a single 100-share position and a cash account in USD:
+///
+/// ```python
+/// class Split(SimulationModule):
+///     applied = None
+///
+///     def process(self, now, context):
+///         if now == 10 and self.applied is None:
+///             changes = [(context.positions[0].id, 100)]
+///             return EquitySettlement(now, changes, Money.from_str("5 USD"))
+///
+///     def acknowledge(self, outcomes):
+///         self.applied = outcomes[0].applied
+/// ```
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.backtest")]
+#[pyclass(module = "nautilus_trader.backtest", name = "EquitySettlement", frozen)]
+#[derive(Debug)]
+pub struct PyEquitySettlement(EquitySettlement);
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyEquitySettlement {
+    #[new]
+    fn new(timestamp: u64, changes: Vec<(PositionId, i64)>, credit: Money) -> Self {
+        Self(EquitySettlement {
+            timestamp: timestamp.into(),
+            changes,
+            credit,
+        })
+    }
+}
+
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.backtest")]
 #[pyclass(
     module = "nautilus_trader.backtest",
@@ -105,6 +145,7 @@ impl PySimulationModule {
 
     fn pre_process(&self, _data: &Bound<'_, PyAny>) {}
 
+    #[gen_stub(override_return_type(type_repr = "EquitySettlement | list[nautilus_trader.model.Money] | None", imports = ("nautilus_trader.model",)))]
     fn process(
         &self,
         _ts_now: u64,
@@ -283,11 +324,14 @@ impl SimulationModule for PythonSimulationModule {
     ) -> anyhow::Result<SimulationModuleResult> {
         Python::attach(|py| -> anyhow::Result<SimulationModuleResult> {
             let context = Py::new(py, PySimulationModuleContext::from_exchange(ctx))?;
-            let adjustments = self
+            let result = self
                 .obj
                 .bind(py)
-                .call_method1("process", (ts_now.as_u64(), context))?
-                .extract::<Option<Vec<Money>>>()?;
+                .call_method1("process", (ts_now.as_u64(), context))?;
+            if let Ok(batch) = result.cast::<PyEquitySettlement>() {
+                return Ok(SimulationModuleResult::Equity(batch.borrow().0.clone()));
+            }
+            let adjustments = result.extract::<Option<Vec<Money>>>()?;
             Ok(adjustments.map_or(
                 SimulationModuleResult::NotReady,
                 SimulationModuleResult::Completed,
